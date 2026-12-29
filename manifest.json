@@ -1,0 +1,10 @@
+{
+ "display_name":"Clean Bean",
+ "loading_order":100,
+ "requires":[],
+ "optional":[],
+ "js":"index.js",
+ "author":"Sora",
+ "homePage":"https://github.com/KiskaSora/Clean-bean",
+ "version":"1.0.0"
+}
