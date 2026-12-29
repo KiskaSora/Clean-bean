@@ -44,6 +44,54 @@ function download(data,name){
  a.download=name+'.jsonl';document.body.append(a);a.click();a.remove();
  setTimeout(()=>URL.revokeObjectURL(a.href),60000);
 }
+const labels={
+ text:'Текст переписки', unused:'Лишние свайпы', copies:'Копии выбранных ответов',
+ thoughts:'Рассуждения', images:'Встроенные картинки', extensions:'Поля расширений',
+ other:'Остальные данные и формат JSONL'
+};
+function breakdown(rows,size){
+ const bins=Object.fromEntries(Object.keys(labels).map(k=>[k,0]));
+ const fields=new Map(),utf=new TextEncoder();
+ const length=v=>utf.encode(JSON.stringify(v)).length;
+ function add(k,path,n){
+  bins[k]+=n;
+  fields.set(path,(fields.get(path)||0)+n);
+ }
+ function visit(v,k,path){
+  if(v!==null&&typeof v==='object'){
+   if(Array.isArray(v))v.forEach(item=>visit(item,k,path+'[]'));
+   else for(const [key,item] of Object.entries(v)){
+    const next=/^(extensions?|extension_data|extensionSettings|extension_settings|third_party)$/i.test(key)?'extensions':
+      key==='reasoning'&&path.endsWith('.extra')?'thoughts':k;
+    visit(item,next,path+'.'+key);
+   }
+   return;
+  }
+  let n=length(v);
+  if(typeof v==='string'&&/data:image/i.test(v)){
+   for(const [uri] of v.matchAll(/data:image\/[\w.+-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=_-]+/gi)){
+    add('images',path+' · изображение',uri.length);n-=uri.length;
+   }
+  }
+  add(k,path,n);
+ }
+ rows.forEach((m,i)=>{
+  if(!i){visit(m,'other','header');return}
+  const id=m.swipe_id??(m.swipes?.length===1?0:null);
+  const valid=Number.isInteger(id)&&id>=0&&id<m.swipes?.length&&m.swipes[id]===m.mes;
+  for(const [key,v] of Object.entries(m)){
+   if((key==='swipes'||key==='swipe_info')&&Array.isArray(v)){
+    v.forEach((item,j)=>{
+     if(valid&&j!==id&&j<m.swipes.length&&!m.is_user&&!m.is_system){
+      add('unused',key+'[] · лишние',length(item)+(id<v.length?1:0));
+     }else visit(item,valid&&id===j&&key==='swipes'?'copies':'other','msg.'+key+'[]');
+    });
+   }else visit(v,key==='mes'?'text':'other','msg.'+key);
+  }
+ });
+ bins.other+=size-Object.values(bins).reduce((a,b)=>a+b,0);
+ return {bins,fields};
+}
 const offline=document.getElementById('sora-clean-local');
 function show(){
  const dialog=document.createElement('dialog');
@@ -61,12 +109,25 @@ function show(){
  button{width:100%;margin-top:8px}#close{width:36px;margin:0;padding:4px}#go{font-weight:bold;background:#9994}
  .card{background:#8882;padding:15px;border-radius:15px;margin:15px 0}.row b{font-size:19px}
  progress{display:block;width:100%;height:9px;accent-color:currentColor;margin:10px 0}
+ details{margin:12px 0;border-block:1px solid #8885;font-size:13px;font-variant-numeric:tabular-nums}
+ summary{padding:12px 0;cursor:pointer;font-size:15px;font-weight:600}
+ .line{display:grid;grid-template-columns:minmax(0,1fr) max-content max-content;gap:7px;align-items:center;padding:6px 0;border-bottom:1px solid #8883}
+ .line span+span{min-width:5.6em;text-align:right;white-space:nowrap}
+ #tops .line{grid-template-columns:minmax(0,1fr) max-content}
+ #tops{margin-bottom:12px}#tops span:first-child{font-family:monospace}
+ @media(max-width:380px){section{padding:15px}.line{font-size:12px;gap:4px}.row b{font-size:16px}}
  [hidden]{display:none!important}#status{white-space:pre-line;font-weight:600}
  </style><section><header>Clean Bean<button id="close" aria-label="Закрыть">×</button></header>
  <small id="name"></small><input id="file" type="file" accept=".jsonl,.txt">
  <div id="body" hidden><div class="card"><div class="row">Исходный чат <b id="old"></b></div>
  <div class="row">После очистки <b id="new"></b></div><progress max="100"></progress><span id="gain"></span></div>
  <div id="stats"></div>
+ <details id="details"><summary>Что занимает место</summary>
+ <div id="bins"></div>
+ <small>Лишние свайпы включают их вложения и рассуждения. Копии выбранных ответов хранятся отдельно от текста сообщений. Внешние файлы не учитываются.</small>
+ <b>Крупнейшие поля после очистки</b><div id="tops"></div>
+ <small>Объём значений по всем сообщениям. Эти поля уже учтены выше. Неопознанные данные расширений входят в остальные данные.</small>
+ </details>
  <label><input type="checkbox" id="sw" checked>Убрать невыбранные свайпы</label>
  <label><input type="checkbox" id="th">Удалить тексты рассуждений бота</label>
  <label>Не трогать в конце<select id="keep"><option value="0">0 сообщений</option><option value="5">Последние 5</option><option value="10">Последние 10</option><option value="20">Последние 20</option></select></label>
@@ -79,22 +140,44 @@ function show(){
  $('close').onclick=()=>dialog.close();
  dialog.oncancel=e=>{if(busy)e.preventDefault()};
  const status=s=>$('status').textContent=s;
+ let before,afterRows,originalSize,afterSize;
+ function renderStats(){
+  if(!$('details').open||!afterRows)return;
+  before??=breakdown(rows,originalSize);
+  const after=breakdown(afterRows,afterSize);
+  const line=(host,...values)=>{
+   const row=document.createElement('div');row.className='line';
+   for(const value of values){
+    const cell=document.createElement('span');cell.textContent=value;row.append(cell);
+   }
+   $(host).append(row);
+  };
+  $('bins').replaceChildren();$('tops').replaceChildren();
+  line('bins','Категория','До','После');
+  for(const k of Object.keys(labels).sort((a,b)=>before.bins[b]-before.bins[a])){
+   line('bins',labels[k],fmt(before.bins[k]),fmt(after.bins[k]));
+  }
+  for(const [path,n] of [...after.fields].sort((a,b)=>b[1]-a[1]).slice(0,6))line('tops',path,fmt(n));
+ }
+ $('details').ontoggle=renderStats;
  function preview(){
   const p=plan(rows,+$('keep').value,$('th').checked,$('sw').checked);
   if(!offline)p.out[0]={...rows[0],chat_metadata:{...rows[0].chat_metadata}};
   if(!offline)delete p.out[0].chat_metadata.integrity;
   clean=(p.removed||p.count)?encode(p.out):raw;
   const a=bytes(raw),b=bytes(clean),gain=a-b;
+  originalSize=a;afterSize=b;afterRows=clean===raw?rows:p.out;
+  renderStats();
   $('old').textContent=fmt(a);$('new').textContent=fmt(b);
   ui.querySelector('progress').value=100*b/a;
-  $('gain').textContent='Экономия '+fmt(Math.max(0,gain))+' · '+Math.max(0,100*gain/a).toFixed(1)+' %';
+  $('gain').textContent='Экономия '+fmt(Math.max(0,gain))+' · '+Math.max(0,100*gain/a).toFixed(1).replace('.',',')+' %';
   $('stats').textContent='Сообщений '+(rows.length-1)+' · Уйдёт свайпов '+p.removed+' из '+p.total;
   $('warn').textContent=(p.skipped?'Пропущено сообщений с расхождениями в свайпах — '+p.skipped+'. ':'')+($('th').checked?'Удаляемых полей reasoning — '+p.count+'. ':'');
   $('go').disabled=!(p.removed||p.count)||gain<=0;
   status($('go').disabled?'При этих настройках нечего сокращать.':'');
  }
  function ready(){
-  check(rows);$('body').hidden=false;$('name').textContent=name;
+  before=null;check(rows);$('body').hidden=false;$('name').textContent=name;
   $('go').textContent=offline?'Скачать очищенную копию':'Создать очищенный чат';
   $('note').textContent=offline?'Файл обрабатывается в этом браузере. Исходный файл остаётся у тебя.':'Оригинал останется в списке чатов как резервная копия. Новый чат займёт дополнительное место.';
   preview();
